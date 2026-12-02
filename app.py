@@ -1,450 +1,547 @@
-
 import streamlit as st
-import chromadb
-import ollama
 
-from pypdf import PdfReader
-from sentence_transformers import SentenceTransformer
-from html import escape
+from document_processor import (
+    extract_text_from_pdf,
+    split_text_into_chunks
+)
+
+from embedding_engine import (
+    create_embeddings,
+    search_similar_chunks
+)
+
+from llm_engine import generate_answer
+from evaluation_engine import evaluate_answer
+from report_generator import generate_evaluation_report
 
 
-# -------------------------------
-# PAGE SETTINGS
-# -------------------------------
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
-    page_title="RAG Agent",
+    page_title="CiteWise AI",
     page_icon="📚",
-    layout="centered"
+    layout="wide"
 )
 
 
-# -------------------------------
-# DARK THEME DESIGN
-# -------------------------------
+# --------------------------------------------------
+# SESSION STATE
+# --------------------------------------------------
 
-st.markdown("""
-<style>
-.stApp {
-    background-color: #0b0b12;
-    color: white;
-}
-
-.main .block-container {
-    max-width: 900px;
-    padding-top: 2rem;
-}
-
-h1 {
-    color: #a78bfa !important;
-    text-align: center;
-}
-
-h2, h3 {
-    color: #c4b5fd !important;
-}
-
-p, label {
-    color: #e2e8f0 !important;
-}
-
-[data-testid="stFileUploader"] {
-    background-color: #171724;
-    border: 1px solid #6d5dfc;
-    border-radius: 12px;
-    padding: 15px;
-}
-
-[data-testid="stTextInput"] input {
-    background-color: #1e1e2e !important;
-    color: white !important;
-    border: 1px solid #6d5dfc !important;
-    border-radius: 10px !important;
-}
-
-.stButton button {
-    background: linear-gradient(90deg, #7c3aed, #2563eb);
-    color: white;
-    border: none;
-    border-radius: 10px;
-    width: 100%;
-    height: 45px;
-    font-size: 16px;
-    font-weight: bold;
-}
-
-.stButton button:hover {
-    border: 1px solid white;
-    color: white;
-}
-</style>
-""", unsafe_allow_html=True)
-
-
-# -------------------------------
-# LOAD EMBEDDING MODEL
-# -------------------------------
-
-@st.cache_resource
-def load_embedding_model():
-    return SentenceTransformer("all-MiniLM-L6-v2")
-
-
-embedding_model = load_embedding_model()
-
-
-# -------------------------------
-# CHAT HISTORY
-# -------------------------------
+if "documents" not in st.session_state:
+    st.session_state.documents = {}
 
 if "chat_history" not in st.session_state:
-    st.session_state.chat_history = []
+    st.session_state.chat_history = {}
 
 
-# -------------------------------
-# MAIN TITLE
-# -------------------------------
+# --------------------------------------------------
+# SIDEBAR
+# --------------------------------------------------
 
-st.title("📚 RAG Agent")
-st.markdown(
-    "<p style='text-align:center;'>"
-    "Ask questions from your PDF documents "
-    "and get AI answers with citations."
-    "</p>",
-    unsafe_allow_html=True
+st.sidebar.title("📚 CiteWise AI")
+
+st.sidebar.caption(
+    "RAG-Based Hallucination Reduction System"
 )
 
-st.divider()
-
-
-# -------------------------------
-# PDF UPLOAD
-# -------------------------------
-
-st.subheader("📂 Upload Your PDF Documents")
-
-uploaded_files = st.file_uploader(
-    "Choose PDF files",
-    type=["pdf"],
-    accept_multiple_files=True
+page = st.sidebar.radio(
+    "Navigation",
+    [
+        "Overview",
+        "Document Chat",
+        "Evaluation",
+        "Documents"
+    ]
 )
 
 
-# -------------------------------
-# QUESTION INPUT
-# -------------------------------
+# --------------------------------------------------
+# OVERVIEW
+# --------------------------------------------------
 
-st.subheader("💬 Ask Your Question")
+if page == "Overview":
 
-question = st.text_input(
-    "Enter your question",
-    placeholder="Example: What is Elliptic Curve Encryption?"
-)
+    st.title("CiteWise AI")
+
+    st.subheader(
+        "RAG-Based Hallucination Reduction System"
+    )
+
+    st.write(
+        "Upload a PDF, ask questions about its content, "
+        "and receive answers grounded in retrieved document passages."
+    )
+
+    total_documents = len(
+        st.session_state.documents
+    )
+
+    total_answers = sum(
+        len([
+            message
+            for message in history
+            if message.get("role") == "assistant"
+        ])
+        for history in st.session_state.chat_history.values()
+    )
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.metric(
+            "Uploaded Documents",
+            total_documents
+        )
+
+    with col2:
+        st.metric(
+            "Generated Answers",
+            total_answers
+        )
+
+    with col3:
+        st.metric(
+            "Evaluation Metrics",
+            "2"
+        )
+
+    st.markdown("---")
+
+    st.subheader("How CiteWise AI Works")
+
+    st.markdown("""
+    1. Upload a PDF document.
+    2. Extract text from the document.
+    3. Split the document into smaller chunks.
+    4. Convert chunks into embeddings.
+    5. Retrieve relevant passages for the question.
+    6. Generate an answer using retrieved context.
+    7. Evaluate citation coverage and context overlap.
+    8. Download the evaluation results.
+    """)
+
+    st.info(
+        "CiteWise AI aims to reduce unsupported answers "
+        "by grounding responses in document passages."
+    )
 
 
-# -------------------------------
-# SETTINGS
-# -------------------------------
+# --------------------------------------------------
+# DOCUMENT CHAT
+# --------------------------------------------------
 
-MAX_DISTANCE = 1.0
-CHUNK_SIZE = 500
-TOP_K = 3
-OLLAMA_MODEL = "qwen2.5:1.5b"
+elif page == "Document Chat":
 
+    st.title("💬 Document Chat")
 
-# -------------------------------
-# PROCESS BUTTON
-# -------------------------------
+    uploaded_file = st.file_uploader(
+        "Upload a PDF document",
+        type=["pdf"]
+    )
 
-if st.button("Ask AI"):
+    if uploaded_file is not None:
 
-    if not uploaded_files:
-        st.warning("Please upload at least one PDF.")
+        document_name = uploaded_file.name
 
-    elif not question.strip():
-        st.warning("Please enter a question.")
+        if document_name not in st.session_state.documents:
 
-    else:
-
-        # -------------------------------
-        # EXTRACT TEXT FROM ALL PDF FILES
-        # -------------------------------
-
-        all_chunks = []
-        all_metadatas = []
-
-        with st.spinner("Reading your PDF documents..."):
-
-            for uploaded_file in uploaded_files:
-
-                uploaded_file.seek(0)
-                pdf = PdfReader(uploaded_file)
-
-                for page_number, page in enumerate(
-                    pdf.pages, start=1
-                ):
-
-                    page_text = page.extract_text()
-
-                    if not page_text:
-                        continue
-
-                    page_text = page_text.strip()
-
-                    for i in range(
-                        0, len(page_text), CHUNK_SIZE
-                    ):
-
-                        chunk = page_text[
-                            i:i + CHUNK_SIZE
-                        ].strip()
-
-                        if chunk:
-
-                            all_chunks.append(chunk)
-
-                            all_metadatas.append({
-                                "source": uploaded_file.name,
-                                "page": page_number
-                            })
-
-        # -------------------------------
-        # CHECK EXTRACTED TEXT
-        # -------------------------------
-
-        if not all_chunks:
-
-            st.error(
-                "No readable text was found in the uploaded PDFs."
-            )
-
-        else:
-
-            # -------------------------------
-            # CREATE EMBEDDINGS
-            # -------------------------------
-
-            with st.spinner("Understanding your documents..."):
-
-                document_embeddings = embedding_model.encode(
-                    all_chunks,
-                    normalize_embeddings=True
-                )
-
-            # -------------------------------
-            # STORE IN CHROMADB
-            # -------------------------------
-
-            client = chromadb.EphemeralClient()
-
-            collection = client.create_collection(
-                name="college_notes",
-                metadata={"hnsw:space": "cosine"}
-            )
-
-            ids = [
-                f"chunk_{i}"
-                for i in range(len(all_chunks))
-            ]
-
-            collection.add(
-                ids=ids,
-                documents=all_chunks,
-                embeddings=document_embeddings.tolist(),
-                metadatas=all_metadatas
-            )
-
-            # -------------------------------
-            # SEARCH RELEVANT INFORMATION
-            # -------------------------------
-
-            with st.spinner("Searching your documents..."):
-
-                query_embedding = embedding_model.encode(
-                    question,
-                    normalize_embeddings=True
-                )
-
-                results = collection.query(
-                    query_embeddings=[
-                        query_embedding.tolist()
-                    ],
-                    n_results=min(TOP_K, len(all_chunks))
-                )
-
-            retrieved_chunks = results["documents"][0]
-            retrieved_metadatas = results["metadatas"][0]
-            distances = results["distances"][0]
-
-            relevant_chunks = []
-            relevant_sources = []
-
-            for chunk, metadata, distance in zip(
-                retrieved_chunks,
-                retrieved_metadatas,
-                distances
+            with st.spinner(
+                "Processing your PDF document..."
             ):
 
-                if distance <= MAX_DISTANCE:
-
-                    relevant_chunks.append(chunk)
-                    relevant_sources.append(metadata)
-
-            # -------------------------------
-            # GENERATE AI ANSWER
-            # -------------------------------
-
-            if not relevant_chunks:
-
-                answer = (
-                    "I couldn't find this information in your PDF."
+                pages = extract_text_from_pdf(
+                    uploaded_file
                 )
 
-            else:
+                chunks = split_text_into_chunks(
+                    pages
+                )
 
-                context = ""
+                if not chunks:
 
-                for chunk, source in zip(
-                    relevant_chunks,
-                    relevant_sources
-                ):
-
-                    context += (
-                        f"\nSource: {source['source']}\n"
-                        f"Page: {source['page']}\n"
-                        f"Content: {chunk}\n"
+                    st.error(
+                        "No readable text was found in this PDF. "
+                        "Please try a text-based PDF."
                     )
-
-                prompt = f"""
-You are a helpful PDF question-answering assistant.
-
-Answer the question using ONLY the information
-provided in the PDF context below.
-
-Rules:
-1. Do not use outside knowledge.
-2. Do not invent information.
-3. If the answer is not available in the context,
-   reply exactly:
-   I couldn't find this information in your PDF.
-4. Give a simple and clear answer.
-5. Do not create fake citations.
-
-PDF CONTEXT:
-{context}
-
-USER QUESTION:
-{question}
-
-ANSWER:
-"""
-
-                with st.spinner("Generating AI answer..."):
-
-                    try:
-
-                        response = ollama.chat(
-                            model=OLLAMA_MODEL,
-                            messages=[
-                                {
-                                    "role": "user",
-                                    "content": prompt
-                                }
-                            ]
-                        )
-
-                        answer = response["message"]["content"]
-
-                    except Exception as e:
-
-                        answer = None
-                        st.error(
-                            "Could not connect to Ollama. "
-                            "Please check that Ollama is running "
-                            "and the model is installed."
-                        )
-                        st.caption(str(e))
-
-            # -------------------------------
-            # DISPLAY ANSWER
-            # -------------------------------
-
-            if answer is not None:
-
-                st.divider()
-                st.subheader("🤖 AI Answer")
-
-                with st.container(border=True):
-
-                    st.write(answer)
-
-                # -------------------------------
-                # DISPLAY CITATIONS
-                # -------------------------------
-
-                if relevant_sources:
-
-                    st.subheader("📖 Sources")
-
-                    unique_sources = []
-
-                    for source in relevant_sources:
-
-                        citation = (
-                            f"{source['source']} - "
-                            f"Page {source['page']}"
-                        )
-
-                        if citation not in unique_sources:
-                            unique_sources.append(citation)
-
-                    for citation in unique_sources:
-
-                        with st.container(border=True):
-                            st.write("📄 " + citation)
 
                 else:
 
-                    st.info(
-                        "No relevant PDF source was found."
+                    chunk_texts = [
+                        chunk["text"]
+                        for chunk in chunks
+                    ]
+
+                    embeddings = create_embeddings(
+                        chunk_texts
                     )
 
-                # -------------------------------
-                # SAVE CHAT HISTORY
-                # -------------------------------
+                    st.session_state.documents[
+                        document_name
+                    ] = {
+                        "pages": pages,
+                        "chunks": chunks,
+                        "embeddings": embeddings
+                    }
 
-                citation_text = ", ".join(
-                    unique_sources
-                ) if relevant_sources else "No source found"
+                    st.session_state.chat_history[
+                        document_name
+                    ] = []
 
-                st.session_state.chat_history.append({
-                    "question": question,
-                    "answer": answer,
-                    "citation": citation_text
+                    st.success(
+                        f"Successfully processed {document_name}"
+                    )
+
+    if st.session_state.documents:
+
+        selected_document = st.selectbox(
+            "Choose a document",
+            list(
+                st.session_state.documents.keys()
+            )
+        )
+
+        document_data = st.session_state.documents[
+            selected_document
+        ]
+
+        history = st.session_state.chat_history.setdefault(
+            selected_document,
+            []
+        )
+
+        st.markdown("---")
+
+        # SHOW PREVIOUS MESSAGES
+
+        for message in history:
+
+            with st.chat_message(
+                message["role"]
+            ):
+
+                st.markdown(
+                    message["content"]
+                )
+
+                metrics = message.get("metrics")
+
+                if metrics:
+
+                    metric_col1, metric_col2 = st.columns(2)
+
+                    with metric_col1:
+
+                        st.metric(
+                            "Citation Coverage",
+                            f'{metrics["citation_coverage"]}%'
+                        )
+
+                    with metric_col2:
+
+                        st.metric(
+                            "Context Overlap",
+                            f'{metrics["context_overlap"]}%'
+                        )
+
+                sources = message.get("sources")
+
+                if sources:
+
+                    with st.expander(
+                        "View retrieved source passages"
+                    ):
+
+                        for source_index, source in enumerate(
+                            sources,
+                            start=1
+                        ):
+
+                            st.markdown(
+                                f"**Source {source_index} — "
+                                f"Page {source['page']}**"
+                            )
+
+                            st.write(
+                                source["text"]
+                            )
+
+                            st.markdown("---")
+
+        # ASK QUESTION
+
+        question = st.chat_input(
+            "Ask a question about your PDF..."
+        )
+
+        if question:
+
+            with st.chat_message("user"):
+                st.markdown(question)
+
+            history.append({
+                "role": "user",
+                "content": question
+            })
+
+            with st.chat_message("assistant"):
+
+                with st.spinner(
+                    "Searching document and generating answer..."
+                ):
+
+                    retrieved_chunks = search_similar_chunks(
+                        question,
+                        document_data["chunks"],
+                        document_data["embeddings"],
+                        top_k=3
+                    )
+
+                    answer = generate_answer(
+                        question,
+                        retrieved_chunks
+                    )
+
+                    metrics = evaluate_answer(
+                        answer,
+                        retrieved_chunks
+                    )
+
+                st.markdown(answer)
+
+                metric_col1, metric_col2 = st.columns(2)
+
+                with metric_col1:
+
+                    st.metric(
+                        "Citation Coverage",
+                        f'{metrics["citation_coverage"]}%'
+                    )
+
+                with metric_col2:
+
+                    st.metric(
+                        "Context Overlap",
+                        f'{metrics["context_overlap"]}%'
+                    )
+
+                st.caption(
+                    "Context overlap measures word overlap with retrieved "
+                    "passages. It does not prove factual accuracy."
+                )
+
+                with st.expander(
+                    "View retrieved source passages"
+                ):
+
+                    for source_index, source in enumerate(
+                        retrieved_chunks,
+                        start=1
+                    ):
+
+                        st.markdown(
+                            f"**Source {source_index} — "
+                            f"Page {source['page']}**"
+                        )
+
+                        st.write(
+                            source["text"]
+                        )
+
+                        st.markdown("---")
+
+            history.append({
+                "role": "assistant",
+                "content": answer,
+                "sources": retrieved_chunks,
+                "metrics": metrics
+            })
+
+
+    else:
+
+        st.info(
+            "Upload a PDF document to start asking questions."
+        )
+
+
+# --------------------------------------------------
+# EVALUATION
+# --------------------------------------------------
+
+elif page == "Evaluation":
+
+    st.title("📊 Answer Evaluation")
+
+    evaluated_answers = []
+
+    for document_name, history in (
+        st.session_state.chat_history.items()
+    ):
+
+        for message in history:
+
+            if (
+                message.get("role") == "assistant"
+                and message.get("metrics")
+            ):
+
+                evaluated_answers.append({
+                    "document": document_name,
+                    "answer": message["content"],
+                    "metrics": message["metrics"]
                 })
 
+    if evaluated_answers:
 
-# -------------------------------
-# DISPLAY CHAT HISTORY
-# -------------------------------
+        total_answers = len(
+            evaluated_answers
+        )
 
-st.divider()
-st.subheader("💬 Chat History")
+        average_citation_coverage = sum(
+            item["metrics"]["citation_coverage"]
+            for item in evaluated_answers
+        ) / total_answers
 
-if st.session_state.chat_history:
+        average_context_overlap = sum(
+            item["metrics"]["context_overlap"]
+            for item in evaluated_answers
+        ) / total_answers
 
-    for chat in reversed(st.session_state.chat_history):
+        col1, col2, col3 = st.columns(3)
 
-        with st.container(border=True):
+        with col1:
 
-            st.markdown("**You:**")
-            st.write(chat["question"])
+            st.metric(
+                "Evaluated Answers",
+                total_answers
+            )
 
-            st.markdown("**AI Assistant:**")
-            st.write(chat["answer"])
+        with col2:
 
-            st.caption("Sources: " + chat["citation"])
+            st.metric(
+                "Average Citation Coverage",
+                f"{average_citation_coverage:.2f}%"
+            )
 
-else:
+        with col3:
 
-    st.caption("Your questions and answers will appear here.")
+            st.metric(
+                "Average Context Overlap",
+                f"{average_context_overlap:.2f}%"
+            )
+
+        st.markdown("---")
+
+        st.subheader("Evaluation History")
+
+        table_data = []
+
+        for index, item in enumerate(
+            evaluated_answers,
+            start=1
+        ):
+
+            table_data.append({
+                "Answer": index,
+                "Document": item["document"],
+                "Citation Coverage": (
+                    f'{item["metrics"]["citation_coverage"]}%'
+                ),
+                "Context Overlap": (
+                    f'{item["metrics"]["context_overlap"]}%'
+                ),
+                "Retrieved Passages": (
+                    item["metrics"]["retrieved_passages"]
+                )
+            })
+
+        st.dataframe(
+            table_data,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        # DOWNLOAD CSV REPORT
+
+        report_csv = generate_evaluation_report(
+            evaluated_answers
+        )
+
+        st.download_button(
+            label="⬇️ Download Evaluation Report",
+            data=report_csv,
+            file_name="citewise_evaluation_report.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+
+        st.markdown("---")
+
+        st.info(
+            "Citation coverage checks whether answer sentences contain "
+            "page citations. Context overlap checks word overlap with "
+            "retrieved text. These metrics do not independently verify "
+            "factual accuracy."
+        )
+
+    else:
+
+        st.info(
+            "No evaluated answers yet. Go to Document Chat, "
+            "upload a PDF, and ask a question."
+        )
+
+
+# --------------------------------------------------
+# DOCUMENTS
+# --------------------------------------------------
+
+elif page == "Documents":
+
+    st.title("📄 Your Documents")
+
+    if st.session_state.documents:
+
+        for document_name, document_data in list(
+            st.session_state.documents.items()
+        ):
+
+            with st.container(border=True):
+
+                st.subheader(
+                    document_name
+                )
+
+                st.write(
+                    f"Pages: {len(document_data['pages'])}"
+                )
+
+                st.write(
+                    f"Chunks: {len(document_data['chunks'])}"
+                )
+
+                if st.button(
+                    "Remove Document",
+                    key=f"remove_{document_name}"
+                ):
+
+                    del st.session_state.documents[
+                        document_name
+                    ]
+
+                    if document_name in st.session_state.chat_history:
+
+                        del st.session_state.chat_history[
+                            document_name
+                        ]
+
+                    st.rerun()
+
+    else:
+
+        st.info(
+            "No documents uploaded yet."
+        )
